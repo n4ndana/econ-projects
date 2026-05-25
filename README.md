@@ -1,4 +1,4 @@
-# econ-projects
+
 # What drives classroom overcrowding in Uttar Pradesh?
 District-level regression analysis of student–teacher ratios using Mission Antyodaya data
 
