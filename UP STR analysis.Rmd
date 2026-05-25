@@ -1,0 +1,1262 @@
+---
+title: "Uttar Pradesh District Analysis: Student-Teacher Ratios"
+author: "Divya Krupa, Rujula Murali, Nandana Raveendran, Junaid"
+date: "`r Sys.Date()`"
+output: 
+  html_document:
+    theme: cosmo
+    toc: true
+    toc_float: true
+    code_folding: show
+---
+
+
+In a state as vast and populous as UP, ensuring quality education is a huge challenge. A key metric for this is the Student-Teacher Ratio. The central question of this project was: What drives these student teacher ratios. We hypothesized that the answer lay in village-level development. Using the Mission Antyodaya dataset, we sought to determine if village-level factors (like infrastructure, economic status, and access to basic amenities) could predict and explain the student-teacher ratio. We work with the first half of districts in Uttar Pradesh.
+
+
+
+```{r setup, include=FALSE}
+# ==============================================================================
+# SETUP AND LIBRARIES
+# ==============================================================================
+knitr::opts_chunk$set(echo = TRUE, warning = FALSE, message = FALSE)
+
+suppressPackageStartupMessages({ 
+  library(tidyverse) 
+  library(dplyr) 
+  library(readr)      
+  library(janitor)    
+  library(scales)     
+  library(glue)       
+  library(stringr)    
+  library(tinytex) 
+  library(ggpubr)
+  library(knitr)
+  library(tibble)
+  library(broom)
+  library(MASS)
+  library(boot)
+  library(gridExtra)
+  library(grid)
+  library(kableExtra) 
+  library(htmltools)
+  library(gridExtra)
+  library(rnaturalearth)
+  library(rnaturalearthdata)
+  library(sf)
+  library(viridis)
+  library(rnaturalearthhires)
+  library(geodata)
+})
+```
+
+
+# 1. Data Loading and Preparation
+
+```{r load_data}
+out_dir <- "data"
+
+path_anty_shrid <- file.path(out_dir, "antyodaya_shrid.csv")
+path_loc_names  <- file.path(out_dir, "shrid_loc_names.csv")
+
+# Read & clean
+anty <- readr::read_csv(path_anty_shrid, show_col_types = FALSE) %>% janitor::clean_names()
+locn <- readr::read_csv(path_loc_names,  show_col_types = FALSE) %>% janitor::clean_names()
+up_data <- locn %>%
+  right_join(anty, by = "shrid2") %>%
+  filter(state_name == "uttar pradesh")
+
+# Select the first half of the districts (from A- F)
+districts_all <- sort(unique(up_data$district_name))
+half_point <- ceiling(length(districts_all)/2)
+first_half <- districts_all[1:half_point]
+
+up_first_half <- up_data %>% filter(district_name %in% first_half)
+
+cat("Total Districts Selected:", length(first_half), "\n")
+```
+
+
+# 2. Train / Test Split
+
+For each district, we randomly split 70% of the villages into a **Training dataset** and the remaining 30% into a **Test dataset**.
+
+```{r split_data}
+set.seed(77) # For reproducibility
+
+up_training <- up_first_half %>%
+  group_by(district_name) %>%
+  slice_sample(prop = 0.7) %>%
+  ungroup()
+
+up_test <- up_first_half %>%
+  anti_join(up_training %>% dplyr::select(shrid2), by = "shrid2")
+
+# Verification Table
+check_split <- up_first_half %>%
+  dplyr::count(district_name, name = "n_total") %>%
+  dplyr::left_join(up_training %>% dplyr::count(district_name, name = "n_train"), by = "district_name") %>%
+  dplyr::left_join(up_test %>% dplyr::count(district_name, name = "n_test"),      by = "district_name") %>%
+  dplyr::mutate(
+    n_train    = dplyr::coalesce(n_train, 0L),
+    n_test     = dplyr::coalesce(n_test,  0L),
+    prop_train = round(n_train / n_total, 2),
+    prop_test  = round(n_test  / n_total, 2)
+  )
+
+knitr::kable(head(check_split, 10), caption = "Split Verification (First 10 Districts)") %>%
+  kable_styling(bootstrap_options = c("striped", "hover"))
+```
+In the above code chunk, we used group_by(district_name) prior to sampling.
+This implements Stratified Random Sampling rather than simple random sampling. Uttar Pradesh is a state of vast disparities. A district like Allahabad has over 2,600 villages, while Baghpat has fewer than 300. A completely random split could accidentally assign all villages from a small district like Baghpat to the training set, leaving none for testing. This would make it impossible to validate our model's performance for that specific region. By grouping by district_name before sampling (group_by(district_name) %>% slice_sample(prop = 0.7)), we force the code to select 70% of villages from every single district. This guarantees that our analysis is geographically balanced and statistically valid for both large and small districts.
+
+
+# 3. Variable Calculation and Filtering
+
+We calculate the `student_teacher_ratio` (STR) and filter for valid values (0-500).
+
+```{r filter_data}
+# Calculate Ratio
+up_training <- up_training %>%
+  mutate(student_teacher_ratio = ifelse(
+    total_primary_school_teachers > 0,
+    total_primary_school_students / total_primary_school_teachers,
+    NA_real_
+  ))
+
+up_test <- up_test %>%
+  mutate(student_teacher_ratio = ifelse(
+    total_primary_school_teachers > 0,
+    total_primary_school_students / total_primary_school_teachers,
+    NA_real_
+  ))
+
+# --- FILTERING LOGIC ---
+# Training Filter
+train_before_total <- nrow(up_training)
+train_na_count <- sum(is.na(up_training$student_teacher_ratio))
+
+up_training_filtered <- up_training %>%
+  filter(between(student_teacher_ratio, 0, 500))
+
+train_after_total <- nrow(up_training_filtered)
+train_range_removed <- (train_before_total - train_na_count) - train_after_total
+train_percent_na_removed <- (train_na_count / train_before_total) * 100
+
+# Test Filter
+test_before_total <- nrow(up_test)
+test_na_count <- sum(is.na(up_test$student_teacher_ratio))
+
+up_test_filtered <- up_test %>%
+  filter(between(student_teacher_ratio, 0, 500))
+
+test_after_total <- nrow(up_test_filtered)
+test_range_removed <- (test_before_total - test_na_count) - test_after_total
+test_percent_na_removed <- (test_na_count / test_before_total) * 100
+
+# ----- TRAINING DATA REPORT -----
+print(paste("----- TRAINING DATA REPORT -----"))
+print(paste("NAs removed:", train_na_count))
+print(paste("Removed (STR outside 0–500):", train_range_removed))
+print(paste("Total before:", train_before_total))
+print(paste("Total after:", train_after_total))
+print(paste("Percent NA:", round(train_percent_na_removed, 2), "%"))
+
+# ----- TEST DATA REPORT -----
+print(paste("----- TEST DATA REPORT -----"))
+print(paste("NAs removed:", test_na_count))
+print(paste("Removed (STR outside 0–500):", test_range_removed))
+print(paste("Total before:", test_before_total))
+print(paste("Total after:", test_after_total))
+print(paste("Percent NA:", round(test_percent_na_removed, 2), "%"))
+```
+During data cleaning, we encountered a something critical: ~23% of the data points had an STR of Infinity (Zero Teachers). The code removed 8,393 entries where the teacher count was zero. This could be a data error but also could be but a reflection of a systemic crisis. According to the UDISE+ 2023–24 report, Uttar Pradesh has 906 primary schools with zero enrollment,yet 2,895 teachers are posted in these non-functional or‘ghost’ schools.The continued existence of such schools diverts scarce teaching resources away from villages with real student populations. 
+We filtered these values (STR 0–500) because "Infinite" ratios break regression models. We must analyze functioning schools to measure overcrowding, but we acknowledge "zero teacher" schools as a separate policy failure.  
+
+
+```{r map_continuous, fig.width=10, fig.height=8, message=FALSE, warning=FALSE}
+
+
+
+india_map <- geodata::gadm(country = "IND", level = 2, path = tempdir())
+up_shapefile <- st_as_sf(india_map) %>% 
+  filter(NAME_1 == "Uttar Pradesh") %>% 
+  clean_names() %>% 
+  mutate(district_clean = tolower(name_2))
+
+
+district_agg <- up_data %>%
+  mutate(student_teacher_ratio = ifelse(total_primary_school_teachers > 0,
+                                        total_primary_school_students / total_primary_school_teachers,
+                                        NA)) %>%
+  filter(between(student_teacher_ratio, 0, 500)) %>% 
+  clean_names() %>%
+  mutate(
+    district_clean = tolower(district_name),
+    district_clean = case_when(
+      district_clean == "akbarpur" ~ "ambedkar nagar",
+      district_clean == "kheri" ~ "lakhimpur kheri",
+      district_clean == "allahabad" ~ "prayagraj",
+      district_clean == "mahamaya nagar" ~ "hathras",
+      district_clean == "kanshiram nagar" ~ "kasganj",
+      TRUE ~ district_clean
+    )
+  ) %>%
+  group_by(district_clean) %>%
+  summarise(avg_ratio = mean(student_teacher_ratio, na.rm = TRUE))
+
+
+up_map_data <- up_shapefile %>%
+  left_join(district_agg, by = "district_clean")
+
+district_centroids <- st_centroid(up_map_data)
+
+ggplot(up_map_data) +
+  geom_sf(aes(fill = avg_ratio), color = "white", size = 0.2) +
+  geom_sf_text(
+    data = district_centroids,
+    aes(label = name_2),
+    color = ifelse(district_centroids$avg_ratio > 35, "white", "black"),
+    size = 2,
+    fontface = "bold",
+    check_overlap = TRUE
+  ) +
+  scale_fill_viridis_c(
+    name = "Students per\nTeacher",
+    option = "plasma",
+    direction = -1,
+    na.value = "lightgray"
+  ) +
+  labs(
+    title = "Student-Teacher Ratios: Uttar Pradesh",
+    subtitle = "Darker colors = More overcrowding"
+  ) +
+  theme_void()
+```
+
+The map shows substantial variation in student–teacher ratios across districts in Uttar Pradesh, with darker areas indicating more overcrowded classrooms. Several central and western districts display high ratios, highlighting potential pressure on teaching capacity, while some eastern and northern districts appear comparatively less burdened.
+
+Note: Districts shown in grey represent missing values due to minor inconsistencies between the shapefile boundaries and the dataset, which prevented precise merging.
+
+To form a basis for our understanding of the educational infrastructure in Uttar Pradesh, we analyzed the Student-Teacher Ratio (STR) across the state. This analysis specifically isolates districts falling alphabetically between A and J (we are the first half of districts for UP) to determine adherence to the Right to Education (RTE) benchmark of 30:1.
+
+
+# 4. Theme-based Regression Analysis 
+
+### 4.1 Variable Definition and Normalization
+
+We convert count-based variables to percentages to avoid population bias.
+
+```{r define_vars}
+# Defining Variable Lists
+health_vars <- c("total_hhd_registered_under_pmjay", "total_anemic_adolescent_girls",       
+                 "total_underweight_child_age_unde", "total_hhd_not_having_sanitary_la")
+
+education_vars <- c("availability_of_middle_school", "availability_of_high_school",
+                    "availability_of_ssc_school", "is_primary_school_with_electrici",
+                    "is_primary_school_with_computer", "is_primary_school_with_playgroun",
+                    "is_primary_school_have_drinking", "any_primary_sch_toilet")
+
+facility_vars <- c("public_transport", "is_broadband_available", "is_aanganwadi_centre_available",
+                   "is_bank_available", "is_post_office_available", "internal_pucca_road",                
+                   "availability_of_public_library")
+
+schemes_and_other <- c("is_pds_available", "total_hhd_engaged_in_farm_activi",        
+                       "total_hhd_having_bpl_cards", "total_hhd_have_got_pmay_house",      
+                       "availability_of_mid_day_meal_sch")
+
+# Normalizing Numerical Variables to Percentages
+up_training_filtered <- up_training_filtered %>%
+  mutate(
+    pmjay_rate = total_hhd_registered_under_pmjay / total_hhd * 100,
+    no_sanitary_rate = total_hhd_not_having_sanitary_la / total_hhd * 100,
+    farm_activity_rate = total_hhd_engaged_in_farm_activi / total_hhd * 100,
+    bpl_rate = total_hhd_having_bpl_cards / total_hhd * 100,
+    pmay_rate = total_hhd_have_got_pmay_house / total_hhd * 100
+  )
+
+up_test_filtered <- up_test_filtered %>%
+  mutate(
+    pmjay_rate = total_hhd_registered_under_pmjay / total_hhd * 100,
+    no_sanitary_rate = total_hhd_not_having_sanitary_la / total_hhd * 100,
+    farm_activity_rate = total_hhd_engaged_in_farm_activi / total_hhd * 100,
+    bpl_rate = total_hhd_having_bpl_cards / total_hhd * 100,
+    pmay_rate = total_hhd_have_got_pmay_house / total_hhd * 100
+  )
+
+
+health_vars_updated <- c("pmjay_rate", "total_anemic_adolescent_girls",       
+                         "total_underweight_child_age_unde", "no_sanitary_rate")
+
+schemes_and_other_updated <- c("is_pds_available", "farm_activity_rate",        
+                               "bpl_rate", "pmay_rate", "availability_of_mid_day_meal_sch")
+
+education_vars_updated <- education_vars
+facility_vars_updated <- facility_vars  
+
+all_theme_vars <- c(health_vars_updated,
+                    education_vars_updated,
+                    facility_vars_updated,
+                    schemes_and_other_updated)
+up_first_half <- up_data %>%
+  filter(district_name %in% first_half) %>%
+  mutate(across(everything(), ~ifelse(is.nan(.), NA, .))) %>%
+  mutate(across(everything(), ~ifelse(is.infinite(.), NA, .))) %>%
+  mutate(student_teacher_ratio = ifelse(
+    total_primary_school_teachers > 0,
+    total_primary_school_students / total_primary_school_teachers,
+    NA_real_
+  ))
+up_filtered <- up_first_half %>%
+  filter(between(student_teacher_ratio, 0, 500))
+up_filtered <- up_filtered %>%
+  mutate(
+    pmjay_rate = total_hhd_registered_under_pmjay / total_hhd * 100,
+    no_sanitary_rate = total_hhd_not_having_sanitary_la / total_hhd * 100,
+    farm_activity_rate = total_hhd_engaged_in_farm_activi / total_hhd * 100,
+    bpl_rate = total_hhd_having_bpl_cards / total_hhd * 100,
+    pmay_rate = total_hhd_have_got_pmay_house / total_hhd * 100
+  ) %>%
+  filter(is.finite(student_teacher_ratio)) %>%
+  dplyr::select(student_teacher_ratio, district_name, all_of(all_theme_vars)) %>%
+  drop_na()
+
+```
+
+To understand what affects Student–Teacher Ratios, we looked for factors that shape how many children come to school and how many teachers are willing or able to work there. A school’s enrollment and staffing depend a lot on the living conditions of the community around it. So, we chose variables from four broad areas that influence how schools actually function.
+
+
+### **A. Financial Access (Money and Stability)**
+
+**is_bank_available (Formal Credit):**
+A bank in the village doesn’t just mean a place to save money. It gives families access to formal loans. When households can borrow safely during hard times—like crop failures—they are less likely to pull children out of school.
+
+**is_post_office_available:**
+In many remote areas, the post office acts like a mini-bank. It’s often the only safe place for savings or small loans. This protects families from high-interest local moneylenders, reducing the chances that children are pushed into work to repay debts.
+
+**bpl_rate & pmay_rate (Poverty Levels):**
+Higher poverty usually means more children depend on government schools. So, where poverty is deeper, the number of students per teacher can naturally be higher.
+
+
+
+### **B. Connectivity & Teacher Access (Getting Teachers to School)**
+
+**internal_pucca_road & public_transport:**
+Most teachers don’t live in the same village as the school. Good roads and transport make it easier for them to reach the school on time. We wanted to see if better connectivity leads to better teacher availability.
+
+**is_broadband_available:**
+Internet access tells us how connected a village is. Schools increasingly require online systems (like digital attendance), and teachers often prefer postings where these basic facilities are available.
+
+
+### **C. Health Barriers (When Children Can’t Attend Regularly)**
+
+**total_anemic_adolescent_girls & underweight_child:**
+Poor nutrition makes children tired and less able to focus, lowering regular attendance. We included these indicators to capture how health issues affect school participation.
+
+**no_sanitary_rate (Lack of Household Toilets):**
+This can work in two ways. Poor sanitation at home often increases illness and dropout. But if the school has toilets, parents—especially of girls—may prefer sending children to school so they have access to safe and clean facilities. This can increase enrollment and, therefore, STR.
+
+**pmjay_rate (Access to Government Health Insurance):**
+Higher PMJAY coverage can improve access to healthcare for low-income households, reducing untreated illnesses in children. Better health may translate into improved attendance and steady enrollment levels, which in turn influence student–teacher ratios.
+
+
+### **D. School Facilities (What Pulls Students In)**
+
+**electricity, playground, library:**
+Basic facilities make a school a more comfortable and engaging place. Fans, lights, and a playground encourage children to attend regularly. Teachers, too, are more likely to stay in schools that have these essentials.
+
+
+
+
+ Standardization and Normalization: 
+The Statistical Challenge: A critical flaw in raw administrative data is the correlation with population size. For example, a large village with 5,000 households will naturally have more BPL cards than a small village of 50 households, even if the the village is significantly poorer. Using raw counts would force our regression model to measure "village size" rather than "socio-economic intensity."
+To resolve this, we applied a normalization transformation across all demographic variables. We converted absolute counts into percentage rates using the Total Households (total_hhd) as the universal denominator.
+
+What we did:$$\text{Variable}_{rate} = \left( \frac{\text{Variable}_{count}}{\text{Total Households}} \right) \times 100$$
+
+This step ensures that a small, destitute village contributes as much weight to the model as a large, wealthy town, allowing us to identify structural failures in the education system regardless of the village's population size.
+
+### 4.2 Running Regressions
+
+```{r theme_regression, results='asis'}
+# Initialize Lists
+health_results <- list()
+education_results <- list()
+facilities_results <- list()
+schemes_results <- list()
+
+districts <- unique(up_training_filtered$district_name)
+
+for(district in districts) {
+  
+  district_data <- up_training_filtered %>%
+    filter(district_name == district) %>%
+    filter(!is.na(student_teacher_ratio) & is.finite(student_teacher_ratio))
+  
+  # Helper Function to Extract Model Data
+  create_theme_row <- function(model, vars_list, dist_name) {
+    summary_obj <- summary(model)
+    coef_df <- as.data.frame(summary_obj$coefficients)
+    coef_df$Variable <- rownames(coef_df)
+    
+    row_data <- tibble(District = dist_name)
+    
+    for(var in vars_list) {
+      if(var %in% coef_df$Variable) {
+        c_row <- coef_df[coef_df$Variable == var, ]
+        est <- round(c_row[1,1], 2)
+        se <- round(c_row[1,2], 2)
+        pval <- c_row[1,4]
+        sig <- ifelse(pval < 0.05, "*", "")
+        row_data[[var]] <- paste0(est, " (", se, ")", sig)
+      } else {
+        row_data[[var]] <- "NA"
+      }
+    }
+    row_data$Adjusted_R2 <- round(summary_obj$adj.r.squared, 4)
+    row_data$RMSE <- round(sqrt(mean(summary_obj$residuals^2)), 4)
+    row_data$Observations <- nrow(district_data)
+    return(row_data)
+  }
+  
+  # 1. Health
+  f_health <- as.formula(paste("student_teacher_ratio ~", paste(health_vars_updated, collapse = " + ")))
+  health_results[[district]] <- create_theme_row(lm(f_health, district_data), health_vars_updated, district)
+
+  # 2. Education
+  f_edu <- as.formula(paste("student_teacher_ratio ~", paste(education_vars_updated, collapse = " + ")))
+  education_results[[district]] <- create_theme_row(lm(f_edu, district_data), education_vars_updated, district)
+
+  # 3. Facilities
+  f_fac <- as.formula(paste("student_teacher_ratio ~", paste(facility_vars_updated, collapse = " + ")))
+  facilities_results[[district]] <- create_theme_row(lm(f_fac, district_data), facility_vars_updated, district)
+
+  # 4. Schemes
+  f_sch <- as.formula(paste("student_teacher_ratio ~", paste(schemes_and_other_updated, collapse = " + ")))
+  schemes_results[[district]] <- create_theme_row(lm(f_sch, district_data), schemes_and_other_updated, district)
+}
+
+# Bind Rows
+health_final <- bind_rows(health_results)
+education_final <- bind_rows(education_results)
+facilities_final <- bind_rows(facilities_results)
+schemes_final <- bind_rows(schemes_results)
+
+# PRINTING RESULTS 
+# We are putting this in hash so that it doesnt take up extra space while printing. 
+# Here, we note down the significant variables 
+#cat("\n### Health Theme Results\n")
+#print(knitr::kable(health_final) %>% kable_styling() %>% scroll_box(height = "300px"))
+
+#cat("\n### Education Theme Results\n")
+#print(knitr::kable(education_final) %>% kable_styling() %>% scroll_box(height = "300px"))
+
+#cat("\n### Facilities Theme Results\n")
+#print(knitr::kable(facilities_final) %>% kable_styling() %>% scroll_box(height = "300px"))
+
+#cat("\n### Schemes Theme Results\n")
+#print(knitr::kable(schemes_final) %>% kable_styling() %>% scroll_box(height = "300px"))
+```
+
+### 4.3 Significant Variable Count
+
+```{r sig_vars}
+count_significant_variables <- function(theme_data, theme_name) {
+  variable_counts <- list()
+  
+  for(var in names(theme_data)) {
+    if(var %in% c("District", "Adjusted_R2", "RMSE", "Observations")) next
+    
+    pos <- 0; neg <- 0; total_sig <- 0
+    
+    for(i in 1:nrow(theme_data)) {
+      val <- theme_data[[var]][i]
+      if(!is.na(val) && val != "NA" && str_detect(val, "\\*")) {
+        coef_val <- as.numeric(str_extract(val, "^[-]?[0-9]+\\.?[0-9]*"))
+        if(!is.na(coef_val)) {
+          if(coef_val > 0) pos <- pos + 1 else neg <- neg + 1
+          total_sig <- total_sig + 1
+        }
+      }
+    }
+    
+    if(total_sig > 0) {
+      variable_counts[[var]] <- tibble(
+        Theme = theme_name, Variable = var, Positive = pos, Negative = neg, Total_Sig = total_sig
+      )
+    }
+  }
+  return(bind_rows(variable_counts))
+}
+
+# Aggregate counts
+final_count_table <- bind_rows(
+  count_significant_variables(health_final, "Health"),
+  count_significant_variables(education_final, "Education"),
+  count_significant_variables(facilities_final, "Facilities"),
+  count_significant_variables(schemes_final, "Schemes")
+) %>% arrange(desc(Total_Sig))
+
+knitr::kable(final_count_table, caption = "Significant Variables (p < 0.05) Count") %>% kable_styling(bootstrap_options = "striped")
+```
+
+The analysis indicates that educational infrastructure; most notably the availability of middle schools, emerges as the most consistently significant determinant across districts. Several facility-related indicators, including post office presence, anganwadi centres, and public transport, also exhibit frequent significance, underscoring the developmental importance of basic service access. Health-related variables such as child undernutrition and adolescent anemia remain significant in multiple districts, reflecting enduring structural health deficits.
+
+# 5. Stepwise Regression 
+
+Combining variables across themes and performing stepwise selection for each district.
+
+```{r stepwise, results='asis'}
+all_variables <- c(health_vars_updated, education_vars_updated, facility_vars_updated, schemes_and_other_updated)
+
+training_data_clean <- up_training_filtered %>% dplyr::select(student_teacher_ratio, all_of(all_variables), district_name)
+test_data_clean <- up_test_filtered %>% dplyr::select(student_teacher_ratio, all_of(all_variables), district_name)
+
+district_results_list <- list()
+variable_selection_counter <- list()
+
+for(curr_dist in unique(training_data_clean$district_name)) {
+  
+  d_train <- training_data_clean %>% filter(district_name == curr_dist) %>% na.omit()
+  d_test <- test_data_clean %>% filter(district_name == curr_dist) %>% na.omit()
+  
+  if(nrow(d_train) < 10 | nrow(d_test) < 5) next
+  
+  tryCatch({
+    full_form <- as.formula(paste("student_teacher_ratio ~", paste(all_variables, collapse = " + ")))
+    null_mod <- lm(student_teacher_ratio ~ 1, data = d_train)
+    full_mod <- lm(full_form, data = d_train)
+    
+    final_mod <- step(null_mod, scope = list(lower = null_mod, upper = full_mod), direction = "both", trace = 0)
+    
+    summ <- summary(final_mod)
+    sig_vars <- rownames(summ$coefficients)[summ$coefficients[,4] < 0.05 & rownames(summ$coefficients) != "(Intercept)"]
+    
+    # Predictions
+    pred_test <- predict(final_mod, newdata = d_test)
+    test_resid <- d_test$student_teacher_ratio - pred_test
+    test_r2 <- 1 - (sum(test_resid^2) / sum((d_test$student_teacher_ratio - mean(d_test$student_teacher_ratio))^2))
+    
+    district_results_list[[curr_dist]] <- list(
+      district_name = curr_dist,
+      selected_variables = sig_vars,
+      number_of_variables = length(sig_vars),
+      training_adj_r2 = summ$adj.r.squared,
+      training_rmse = sqrt(mean(summ$residuals^2)),
+      test_r2 = test_r2,
+      test_rmse = sqrt(mean(test_resid^2)),
+      training_data = data.frame(fitted = fitted(final_mod), residuals = residuals(final_mod)),
+      test_data = data.frame(fitted = pred_test, residuals = test_resid)
+    )
+    
+    for(v in sig_vars) {
+      variable_selection_counter[[v]] <- ifelse(is.null(variable_selection_counter[[v]]), 1, variable_selection_counter[[v]] + 1)
+    }
+  }, error = function(e) { NULL })
+}
+
+# SUMMARY TABLES
+if(length(district_results_list) > 0) {
+  results_summary_table <- map_dfr(district_results_list, function(x) {
+    tibble(
+      District = x$district_name,
+      Num_Vars = x$number_of_variables,
+      Train_Adj_R2 = round(x$training_adj_r2, 3),
+      Test_R2 = round(x$test_r2, 3),
+      Train_RMSE = round(x$training_rmse, 2),
+      Test_RMSE = round(x$test_rmse, 2)
+    )
+  })
+  
+  cat("\n### Stepwise Model Performance\n")
+  print(knitr::kable(results_summary_table, caption = "Stepwise Regression Results Overview") %>%
+          kable_styling() %>%
+          scroll_box(height = "400px"))
+  
+  # Top 5
+  top5 <- results_summary_table %>% arrange(desc(Train_Adj_R2)) %>% head(5)
+  cat("\n### Top 5 Performing Districts\n")
+  print(knitr::kable(top5, caption = "Top 5 Districts (by Training R2)"))
+  
+  # Bottom 5
+  bot5 <- results_summary_table %>% arrange(Train_Adj_R2) %>% head(5)
+  cat("\n### Bottom 5 Performing Districts\n")
+  print(knitr::kable(bot5, caption = "Bottom 5 Districts (by Training R2)"))
+  
+  # Frequencies
+  freq_table <- tibble(Variable = names(variable_selection_counter), Count = unlist(variable_selection_counter)) %>% arrange(desc(Count)) %>% head(10)
+  cat("\n### Most Frequent Variables\n")
+  print(knitr::kable(freq_table, caption = "Top 10 Selected Variables"))
+}
+```
+Themewise Significant Variables: 
+
+A.availability_of_middle_school
+Result: Significant and Positive in 26 out of 36 districts.
+This is the strongest finding in the entire dataset. Villages that possess a Middle School (Grades 6-8) have significantly higher Student-Teacher Ratios in their Primary Schools (Grades 1-5).
+
+This supports our hypothesis of "Educational Continuity." We think that parents might prefer to enroll children in primary schools that feed into a local middle school. If a village lacks a middle school, parents perceive a "dead end" and are more likely to bypass the local government primary school in favor of private options or schools in neighboring villages, leaving the local STR low.
+
+Additionally, middle schools mostly function as cluster hubs and places that have functioning cluster hubs i.e. primary and middle schools will tend to receive more consistent deployment. To back this up, the ministry of human resources development released a set of guidelines on rationalizing schools (https://www.education.gov.in/sites/upload_files/mhrd/files/Guidelines%20for%20Rationalization.pdf), which describes the importance of clubbing stand alone schools with middle schools so that it will lead to better infrastructure in terms of teachers, facilities and events. The guidelines itself reports 1501 schools without zero student enrollment, and still we can trace it back to present day trend, in terms of continuity in patterns. As per UDISE, (Unified District Information System for Education Plus. (2024). UDISE+ 2023–24: School education in India - Statistics & analysis. Ministry of Education, Government of India. https://udiseplus.gov.in), there are 906 primary schools with 2800 plus teachers being posted in these ghost schools. This creates a shortage in villages where children actually attend the school. This explains as to why our education variables shows positive coefficients, based on the above sources, one should acknowledge the fact that infrastructure doesn't always guarantee presence of teachers. 
+
+B.is_post_office_available
+Result: Significant and Positive in 15 districts.
+As hypothesized before, the Post Office could act as a proxy as an administrative hub. These villages might serve as economic magnets for surrounding small villages, thus drawing in higher populations and consequently overcrowding the local schools. The presence of financial services also could retains the population. This could prevent distress migration.
+
+C. is_pds_available 
+Result: Significant and Positive in 13 districts.
+The presence of a Ration Shop correlates with higher STR. This indicates that poorer populations—who rely on food security schemes—are also the primary consumers of government education. Wealthier villages (less reliance on PDS) could use private schooling, lowering the pressure on government infrastructure.
+
+D. total_underweight_child
+Result: Significant and Positive in 8 districts.
+This is a counter-intuitive but telling correlation. High malnutrition rates often correlate with high birth rates and extreme poverty.(https://pmc.ncbi.nlm.nih.gov/articles/PMC7485412/) In these specific districts, the sheer volume of the child population (demand) overwhelms the system, regardless of the health quality. The "Health" barrier to attendance is being overshadowed by the sheer demographic weight of the region.
+
+E. is_aanganwadi_centre_available
+Results : Significant and positive in 11 districts. 
+Anganwadis existance in villages can pull more children into the schooling pipeline, especially in poorer villages. But teacher hiring does not rise at the same pace, so student–teacher ratios end up higher.
+
+
+**Limitations :** Low Adjusted $R^2$:The tables reveal that for many districts, the Adjusted $R^2$ is between 0.002 and 0.05: our current variables explain only a small fraction (0.2% to 5%) of the variance in Student-Teacher Ratios.
+
+What this means: STR is "noisy." While infrastructure (Middle Schools, Post Offices) matters, there are massive omitted variables. The most likely missing drivers are Administrative/Political factors (e.g., how often the District Magistrate transfers teachers, political favor in staff allocation) which are not captured in village-level census data.
+
+#####################################################
+
+Having established thematic correlations in the earlier code chunk, we were thinking of the potential issues with our analysis and stumbled upon one; Multicollinearity. A village with a bank most likely also has a post office and a road. 
+Feeding all 25+ variables into a single model would cause the coefficients to destabilize, making it impossible to isolate the "true" drivers.
+
+To solve this, we implemented Bidirectional Stepwise Regression for each district.
+
+A. The code uses the step() function with direction = "both".
+It starts with a "Null Model" (intercept only) and iteratively adds or subtracts variables.At each step, it calculates the Akaike Information Criterion (AIC). 
+
+The AIC only keeps a new variable if the predictive gain outweighs the "cost" of adding another parameter.Result: This halps to keep the best set of predictors for each specific district.
+
+B. We also tested the model: We manually calculated the $R^2$ on the Test data. If a model has a high Training $R^2$ but a negative Test $R^2$, it indicates Overfitting; basically the model memorized the training data but failed to generalize to new villages.
+
+
+**Results & Interpretation**
+
+The results confirm the complexity of the educational landscape in Uttar Pradesh. The low $R^2$ values across the board indicate that while we can identify influencers, we cant really make any accurate inferences. 
+
+A. availability_of_middle_school was selected in 22 out of 36 districts.
+This is again similar to what we found when we ran the thematic regressions but with higher statistical confidence. This backs our hypothesis: the strongest predictor of primary school enrollment is the existence of a next step (Middle School) in the same village.
+
+
+B. The "Gautam Buddha Nagar" Case
+
+The regression model applied to Gautam Buddha Nagar shows us an extreme contrast between training and test performance. On the training set, the model achieves an adjusted R² of 0.362, which is the highest among all our districts! (The fact that our highest R² is still so small needs to be noted) This indicates a moderate fit, suggesting that the model captured some meaningful patterns in the training data. However, on the test set, the R² drops to -0.148; which is a negative value that signals the model performs worse than simply predicting the mean. This sharp decline is a case of "overfitting" , where the model learns patterns that are specific to the training data but fail to generalize.
+
+
+
+C. The Bottom 5 Districts: Etah, Ghaziabad, Hardoi$R^2$: ~0.01 (1%)
+Interpretation: In these districts, the model is essentially useless ($R^2 \approx 0$). This implies that in Hardoi or Etah, the Student-Teacher Ratio is driven entirely by factors outside our dataset; could be something like political interference in teacher transfers, caste dynamics, or unmeasured local leadership issues.
+
+
+
+# 7. Diagnostic Plots
+
+Below are the residual plots for the training and test sets for each district model. We have shrunk the size and plotted training and test plots side by side for easier readability. 
+
+```{r plotting_section, echo=FALSE, results='asis', fig.width=12, fig.height=4, warning=FALSE}
+
+library(patchwork)
+
+if (length(district_results_list) > 0) {
+  
+  for (curr_dist in names(district_results_list)) {
+    
+    d_res <- district_results_list[[curr_dist]]
+    
+    # Markdown header for district
+    cat("Visual Analysis: ", curr_dist, "\n\n")
+    
+    # Training plot
+    p1 <- ggplot(d_res$training_data, aes(x = fitted, y = residuals)) +
+      geom_point(color = "blue", alpha = 0.6) +
+      geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+      geom_smooth(method = "loess", se = FALSE, color = "darkblue") +
+      labs(
+        title = paste("Training Set:", curr_dist),
+        subtitle = paste(
+          "Adj R2:", round(d_res$training_adj_r2, 3),
+          "| RMSE:", round(d_res$training_rmse, 2)
+        )
+      ) +
+      theme_minimal()
+    
+    # Test plot
+    p2 <- ggplot(d_res$test_data, aes(x = fitted, y = residuals)) +
+      geom_point(color = "green", alpha = 0.6) +
+      geom_hline(yintercept = 0, color = "red", linetype = "dashed") +
+      geom_smooth(method = "loess", se = FALSE, color = "darkgreen") +
+      labs(
+        title = paste("Test Set:", curr_dist),
+        subtitle = paste(
+          "Test R2:", round(d_res$test_r2, 3),
+          "| RMSE:", round(d_res$test_rmse, 2)
+        )
+      ) +
+      theme_minimal()
+    
+
+    combined_plot <- (p1 | p2) &
+  theme_minimal(base_size = 8)
+print(combined_plot)
+
+  }
+}
+
+
+
+```
+
+The visualizations presented are Residual vs. Fitted plots
+
+X-axis (Fitted Values): The predicted Student–Teacher Ratio generated by the regression model.
+Y-axis (Residuals): The error term (Actual – Predicted). Ideally, residuals should be evenly scattered around zero with no visible pattern.
+
+The blue (training) and green (test) curves represent LOESS (Locally Estimated Scatterplot Smoothing). LOESS is a non-parametric smoothing technique that constructs a curve by fitting a series of local regressions across the range of fitted values. In residual plots, the purpose of LOESS is to reveal whether the model has failed to capture a systematic pattern:
+
+In a well-specified model, the LOESS line should be perfectly flat at y = 0. Any curvature or slope indicates model misspecification, nonlinearity, or omitted structure.
+
+How LOESS Works in These Districts (Etah and Ghaziabad) To interpret the LOESS curves correctly, we must first recognize the unique structure of the fitted values in these districts.
+
+Discrete Fitted Values from Stepwise Regression:
+For Etah and Ghaziabad, the stepwise procedure selected only one or two binary predictors (for example, availability_of_middle_school, which was frequently selected across districts).
+Because the predictors are binary:
+The model can produce only two possible predictions for the Student–Teacher Ratio.
+As a result, the residuals appear as two vertical stacks on the plot, rather than a continuous cloud.
+
+Specifically:
+Etah: residual clusters at fitted values ≈ 26 and ≈ 31.5
+Ghaziabad: residual clusters at fitted values ≈ 25.2 and ≈ 31.8
+
+There are no observations at all between these fitted values.
+
+Why the LOESS Curve Becomes a Deep U-Shape:
+
+LOESS is designed to fit a smooth curve across the full range of fitted values. However, in these districts, LOESS encounters a structural challenge: At fitted value 26 (or 25 in Ghaziabad)
+
+LOESS sees a dense vertical tower of points.
+The residuals at this x-value are tightly concentrated around zero.
+The LOESS curve therefore starts close to y = 0. Between 26 and 31.5
+There are no points whatsoever for LOESS to fit. Yet LOESS must still draw a curve connecting the two clusters.
+
+Because the algorithm performs weighted local regressions, the absence of data in the middle forces the curve to swing downward or upward to maintain smoothness.
+
+At fitted value 31.5 (or 31.8 in Ghaziabad).LOESS again encounters another vertical stack of residuals around zero. It must return to that level, creating the other side of the curve.These factors cause the dramatic U-shaped curve that connects the two residual towers.This shape does not represent an underlying nonlinear pattern in the data 
+
+
+# PART B 
+
+## Regression Model 
+
+We pooled the entire dataset into a single State-Level Model.Formula: STR ~ Health + Education + Facilities + Schemes + District_Fixed_Effects
+By controlling for the district name (Fixed Effects), we remove the unobserved influence of specific district administrations This allows us to see the average impact of our selected variables across the entire state.
+```{r}
+state_formula <- as.formula(
+  paste("student_teacher_ratio ~", paste(all_theme_vars, collapse = " + "), "+ district_name")
+)
+state_model <- lm(state_formula, data = up_filtered)
+summary(state_model) #dont print in report, just mention the stats
+```
+
+
+The model achieves an Adjusted R^2 of 0.087, meaning that the included village-level variables explain roughly 8.7% of the variation in Student–Teacher Ratios (STRs) across Uttar Pradesh.
+This is expected in a large, heterogeneous state where schooling choices are shaped by both measurable infrastructure and unobserved behavioural or administrative factors.
+The coefficients therefore represent some systematic, state-wide drivers of overcrowding that are visible in the data, while the remaining variation could be arising from factors not captured in the dataset (migration, teacher attendance,etc ).
+
+
+Below, each key predictor is interpreted. All mechanisms are hypothesized, we were not able to find trustworthy, relavent and accurate secondary sources to back these up. 
+
+
+A. availability_of_middle_school
+
+Coefficient: +3.86 (p < 2e–16)
+Villages with a middle school have, on average, 3.9 more students per teacher in their primary school.
+
+Interpretation (Hypothesized Mechanism):
+Parents might prefer schooling pathways that allow children to transition smoothly to higher grades. A primary school located in a village with a middle school offers this continuity.
+As a result: Parents from nearby small villages may consolidate into these villages.
+Parents in the same village may avoid distant middle schools and cluster around the “complete pathway” village. Thus, primary schools in villages without a middle school are at risk of being bypassed, while those with one become overcrowded.
+
+B. is_post_office_available
+
+Coefficient: +2.82 (p < 2e–16)
+Villages with a post office have about 3 more students per teacher.
+
+Interpretation (Hypothesized Mechanism):
+A post office is not only for mail—it also handles basic money services like small savings accounts, pension payments, and MGNREGA wages. Because of this, these villages tend to be more active and better connected.
+
+This can lead to three effects: People from nearby smaller villages may shift here or send their children here because the village is better serviced.
+Families may prefer to stay in such villages due to easier access to government services.
+As a result, the primary school ends up with more children enrolling, raising the student–teacher ratio.
+
+C. bpl_rate (Below Poverty Line %) — Positive and Significant (p < 0.001)
+
+Villages with higher poverty levels have higher STRs.
+
+Interpretation (Hypothesized Mechanism):
+Families with higher income might prefer to choose private schools. When poverty increases:
+
+Fewer families can afford private schools.
+More children remain in the government school system.
+The pressure on government teachers rises, while teacher recruitment may not rise at the same pace.
+
+In other words, poverty might not reduce the number of children rather it reduces alternatives, which increases overcrowding in government schools.
+
+D. any_primary_sch_toilet
+
+Coefficient: +3.65 (p = 0.001)
+Schools with toilets have about 3.6 more students per teacher.
+
+Interpretation (Hypothesized Mechanism):
+While higher STR seems “bad,” this pattern makes sense. Toilets—especially for girls—strongly influence where parents send their children.
+Villages without toilets in their schools may see:
+Parents sending children to the nearest village that has a toilet.
+More girls joining schools that feel safer and cleaner.
+Enrollment rising faster than teacher appointments.
+Thus, toilets attract more students, and this increases STR.
+
+E. availability_of_public_library
+
+Coefficient: –3.05 (p < 0.001)
+Villages with a library have about 3 fewer students per teacher.
+
+Interpretation (Hypothesized Mechanism):
+
+We have thought of some ways to understand this
+
+Better-off villages are more likely to have a library and to have fewer children in government schools, because more families choose private schools.
+
+A library might reflects a village that is more focused on education, which may also mean better local efforts to keep class sizes manageable.
+
+Villages closer to towns may have more than one schooling option, so students are spread out across different schools.
+
+Overall, a library could represent villages with better resources and management, which helps keep STR lower.
+
+
+- District Differences (Fixed Effects): Structural Overcrowding
+
+These district-level values show how much more (or less) overcrowded a district is, even after accounting for every visible variable like toilets, poverty, roads, banks, and libraries.
+
+Some districts show extremely high unexplained overcrowding:
+
+Budaun: +19.4
+
+Bahraich: +12.8
+
+Balrampur: +11.3
+
+Hardoi: +11.2
+
+This means that, compared to Agra, these districts have 10–20 more students per teacher purely due to structural or administrative reasons that are not captured in our village-level data.
+
+# Residual Plot
+```{r}
+# Extract fitted & residuals
+fitted_vals <- fitted(state_model)
+residual_vals <- resid(state_model)
+
+plot(fitted_vals, residual_vals,
+     pch = 19, cex = 0.6,
+     xlab = "Fitted Values",
+     ylab = "Residuals",
+     main = "Residuals vs Fitted (State-Level Model)")
+
+abline(h = 0, lwd = 2)
+```
+
+
+This residuals vs fitted values plot reveals significant model specification issues that undermine the reliability of the state-level regression. We see that the linear model fails to capture the true relationship, systematically mispredicting student-teacher ratios for districts at both low and high ends of the scale. This violation of linearity assumptions means the estimated coefficients even for districts like Budaun and Etawah are likely biased and cannot be fully trusted.
+
+Furthermore, the presence of heteroscedasticity; where residual spread widens as predicted values increase—compromises the statistical significance tests. This pattern suggests the model's predictions are less reliable for districts with higher student-teacher ratios, while several extreme outliers exceeding 100 students per teacher indicate complete model failure for certain districts. These diagnostic results highlight us that we will need model refinement before drawing any policy conclusions about district-level STR.
+
+```{r}
+# Plot 2: Histogram of cleaned residuals
+hist(
+  residual_vals, 
+  breaks = 40,
+  main = "Histogram of Residuals",
+  xlab = "Residuals",
+  ylab = "Frequency",
+  col = "lightblue",
+  border = "white"
+)
+```
+
+
+This right-skew histogram reinforces the concerns raised by the residuals vs. fitted plot, confirming that the model's errors are not random. The prevalence of large, positive residuals indicates a consistent failure to account for the factors that shows different levels of STRs. So consequently,  we must keep in mind that the model's predictions for the most "critically affected" districts should be treated with caution.
+
+```{r}
+# Plot 3: QQ Plot for Normality Check 
+qqnorm(residual_vals, main = "Normal Q-Q Plot")
+qqline(residual_vals, col = 'red')
+```
+
+
+Furthermore, the Q-Q plot provides definitive evidence that the model's residuals deviate severely from a normal distribution. The points sharply curve away from the red reference line at both ends but mainly at the right end, forming an 'S' shape. This heavy-tailed distribution confirms that the model produces many more extreme outliers (both high and low) than would be expected under normality. This violation undermines the validity of any p-values or confidence intervals generated by the model.
+
+
+```{r}
+# Get model results
+model_results <- tidy(state_model)
+
+# Table 1: Significant Districts
+significant_districts <- model_results %>%
+  filter(grepl("^district_name", term)) %>%
+  filter(p.value < 0.05) %>%
+  mutate(
+    significance = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01 ~ "**",
+      p.value < 0.05 ~ "*" 
+    ),
+    district = gsub("^district_name", "", term)
+  ) %>%
+  dplyr::select(district, estimate, std.error, statistic, p.value, significance)
+
+```
+
+```{r District plot}
+# Get all district coefficients (significant and non-significant)
+district_coefs <- tidy(state_model) %>%
+  filter(grepl("^district_name", term)) %>%
+  mutate(
+    district = gsub("^district_name", "", term),
+    significant = p.value < 0.05
+  )
+#plot
+ggplot(district_coefs, aes(x = reorder(district, estimate), y = estimate, fill = significant)) +
+  geom_col(width = 0.7) +  # Use geom_col() for bars
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "blue") +
+  coord_flip() + 
+  labs(
+    title = "District Coefficients for Student-Teacher Ratio", 
+    x = "District",
+    y = "Coefficient Estimate",
+    fill = "Significant (p < 0.05)",
+  ) +
+  theme_minimal() +
+  scale_fill_manual(values = c("FALSE" = "gray", "TRUE" = "darkred"))
+
+```
+
+
+The district dummy variables capture systematic differences in student-teacher ratios (STR) across districts after controlling for other socioeconomic factors. The reference district here is Agra(Intercept = 17.013445).
+
+###  Crisis Districts: High STR districts:
+
+
+- **Budaun** (+19.38), **Bahraich** (+12.83), **Bara Banki** (+11.84), **Balrampur** (+11.32), and **Hardoi** (+11.17)  have **11-19 more students per teacher** than Agra, indicating severe classroom overcrowding.
+
+
+### Moderate Shortage Districts: Substantial Deficits
+- **Banda** (+9.39), **Bareilly** (+9.22), **Hamirpur** (+8.71), **Chitrakoot** (+5.84), **Gonda** (+6.16), **Farrukhabad** (+6.08) also face substantial staffing gaps.
+
+### Marginal Variation Districts: Moderate Differences
+**Monitoring and incremental improvement**
+
+
+- **Ballia** (+4.53), **Ghazipur** (+2.75), **Bulandshahr** (+2.77), **Chandauli** (+2.88) demonstrate smaller but statistically significant shortages.
+
+
+- These districts may require **focused attention** to prevent deterioration.
+
+###  High-Performing Districts: Efficient Staffing or lesser enrollment?
+**Best practice models**
+
+
+- **Etawah** (-9.01) shows exceptional performance with 9 fewer students per teacher
+
+
+- **Bijnor** (-5.27), **Auraiya** (-5.09) ,**Baghpat** (-4.25), **Fatehpur** (-3.79) and maintain favorable ratios. We do not know whether it is because of higher number of teachers or due to lesser enrollment. However, we did find out that the literacy rate in **Etawah** is about 81.06% which can be an indicator of better economic infrastructure overall, paving a way to rule out the lesser enrollment hypothesis.
+
+While these lower ratios are desirable, the model cannot distinguish between the two underlying causes: better teacher availability versus lower student enrollment. However, external data, like the literacy rate of Etawah can provide us with more context.
+
+In the district coefficient plot, the spatial heterogeneity in STR  further provides us a visual representation of the  uneven distribution of teachers across districts. High-STR districts require targeted recruitment or redistribution of teachers, while low-STR districts could offer lessons on resource allocation practices.
+The clear color differentiation shows that most extreme coefficients (both positive and negative) are statistically significant (red bars), while many moderate coefficients are not statistically significant (gray bars). This pattern reinforces the reliability of the most severe findings.
+So this variation shows us why a targeted, district-specific approach is necessary rather than a one-size-fits-all state-level strategy. The dramatic variation in STR across districts, even after controlling for other factors, can be due to historical allocation patterns, administrative capacity, and local governance that likely play crucial roles in STR.
+
+Now, let us look at the significant variables.
+
+```{r Variable plot}
+# Create significant_vars 
+significant_vars <- tidy(state_model) %>%
+  filter(!grepl("^district_name", term)) %>%
+  filter(term != "(Intercept)") %>%
+  filter(p.value < 0.05) %>%
+  mutate(
+    significance = case_when(
+      p.value < 0.001 ~ "***",
+      p.value < 0.01 ~ "**",
+      p.value < 0.05 ~ "*"
+    ),
+    estimate_label = paste0(round(estimate, 3), " ", significance)
+  )
+
+#plot
+ggplot(significant_vars, aes(x = reorder(term, estimate), y = estimate)) +
+  geom_col(aes(fill = estimate > 0), width = 0.7) +
+  geom_text(
+    aes(label = estimate_label, 
+        hjust = ifelse(estimate > 0, 1.1, -0.1)),  # Move hjust inside aes()
+    vjust = 0.5,  # Center vertically in bars
+    size = 3.5,
+    color = "black",
+    fontface = "bold"
+  ) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  coord_flip() +
+  labs(
+    title = "Coefficients of Significant Variables",
+    subtitle = "Variables significantly affecting Student-Teacher Ratio (p < 0.05)",
+    x = "Variable",
+    y = "Coefficient Estimate"
+  ) +
+  theme_minimal(base_size = 9) +
+  scale_fill_manual(values = c("TRUE" = "steelblue", "FALSE" = "coral"), guide = "none") +
+  scale_y_continuous(expand = expansion(mult = c(0.1, 0.1)))  # Add padding for labels
+# further analysis for primary sch toilet
+mean_no_sanitary <- mean(up_filtered$no_sanitary_rate, na.rm = TRUE)
+```
+
+
+After estimating the regression model, nine variables were found to be statistically significant at the 5% level. Their coefficients and developmental implications are interpreted below.
+
+1. Availability of middle school (Coefficient = 3.855)
+Availability of middle school, once again has the highest coefficient. We have already spoken about why this might be previously. 
+
+2. Availability of Toilets in Primary School (Coefficient = 3.6501)
+
+The presence of a toilet in the primary school is positively associated with STR. One possible explanation is that schools with basic facilities tend to attract higher enrollment, especially among younger children and girls, increasing classroom pressure without a matching rise in teacher appointments. In many rural settings, parents prefer sending children to schools with minimum amenities, causing these schools to become more crowded relative to those lacking infrastructure. Thus, the coefficient may reflect enrollment-driven increases in STR in better-equipped schools.
+In our dataset, after extensive filtering, the average rate of households without sanitary latrines is 4.76%.
+An NCBI study done in 2025 on the prevalence of non toilet households in India (2022-23)
+(https://pmc.ncbi.nlm.nih.gov/articles/PMC12180355/) shows that out of the 163 million households in India that do not have toilets, 71% of then are from UP, Bihar, Odisha, MP, Rajasthan and Jharkhand.
+A Press Information Bureau report shows that under the Swacch Bharat Initiative, around 98% of the toilets were reconstructed in UP. So this is a strong evidence as to why presence of a toilet in primary schools can lead to higher student enrollment.
+
+3. Total underweight children age under 6 (Coefficient = 0.0184)
+
+A higher number of underweight children is associated with higher STR, indicating a shortage of teachers in areas with greater child malnutrition. This pattern suggests that nutritional deprivation and educational deprivation cluster spatially: villages with poorer health outcomes often experience weaker public service delivery, including insufficient teacher appointment, inadequate school facilities, and low institutional capacity. This aligns with broader evidence that human development deficits tend to reinforce each other.
+
+4. BPL rate (Coefficient = 0.0141)
+
+A higher share of Below-Poverty-Line households is positively associated with higher STR. Poorer villages typically have limited access to private schooling alternatives, and weaker bargaining power to demand additional teacher postings. These factors collectively lead to overcrowded public primary schools. The coefficient therefore captures the broader link between income poverty and constrained educational resources at the local level.
+
+5. Availability of Aanganwadi Centre (Coefficient = 1.5628)
+
+Villages with an Aanganwadi centre show higher STR in primary schools. Aanganwadi presence indicates stronger institutional reach and better enrollment mobilisation under Integrated Child Development Services(ICDS). These centres improve early childhood participation and readiness, resulting in higher transition rates into primary school. However, if teacher recruitment does not keep pace with increased enrollment, STR rises. Thus, the coefficient likely captures the enrollment effect rather than a lack of educational infrastructure.
+
+6. Availability of Post Office  (Coefficient = 2.8263)
+
+The presence of a post office is positively associated with STR. A post office often signals that the village is a local service node with higher population density and footfall. Such villages typically experience greater demand for public schooling, including inflows from nearby habitations. Higher student volumes, combined with slow adjustments in teacher deployment, contribute to increased STR levels. 
+
+7. Availability of Public Library (Coefficient = –3.0535)
+
+This is our only variable with negative coefficient. The availability of a public library is associated with significantly lower STR.  We can believe that a public library reflects a higher level of educational infrastructure, local governance capacity, and community investment in learning. Villages with such facilities tend to have better schooling environments, stronger administrative support, and greater oversight over teacher availability. So it is not hard to believe that these conditions help reduce overcrowding, resulting in lower student–teacher ratios.
+
+8. Availability of PDS  (Coefficient = 1.7608)
+
+Villages with a Public Distribution System outlet display higher STR. PDS presence typically marks settlements that serve as central locations for surrounding hamlets. These villages can attract higher school enrollment due to their functional importance and accessibility. As student numbers rise, any lag in assigning additional teachers results in overcrowded classrooms, producing the observed positive coefficient.
+
+9. Availability of Mid-Day Meal Scheme in School (Coefficient = 2.3208)
+
+Intuitively, it makes sense why this variable has a positive coefficient. The scheme incentives attendance, especially among economically vulnerable households like many of UP, leading to increased enrollment. However, teacher postings do not always adjust proportionally to enrollment surges. Consequently, schools with active MDM implementation often face higher student loads, which is reflected in elevated STR levels.
+
+In sum, the results show that villages with higher deprivation (reflected in greater undernutrition and higher BPL rates) tend to have more crowded primary schools, resulting in higher STR. At the same time, villages with stronger institutional presence (middle schools, Aanganwadis, PDS outlets, mid-day meals) experience higher enrollment but may not have not proportional teacher expansion, also raising STR. Only the presence of a public library is linked to lower STR, indicating better educational support systems. Overall, both poverty and uneven service delivery contribute to higher STR at the primary level.
+
+```{r}
+# Export to CSV
+write.csv(significant_districts, "significant_districts.csv", row.names = FALSE)
+write.csv(significant_vars, "significant_variables.csv", row.names = FALSE)
+```
+
+# 8. Bootstrapping
+```{r}
+# Get term names for bootstrap
+district_terms <- paste0("district_name", significant_districts$district)
+variable_terms <- significant_vars$term
+
+# Combine all significant terms
+all_sig_terms <- c(district_terms, variable_terms)
+
+# Simple bootstrap
+set.seed(123)
+n_boot <- 1000
+boot_matrix <- matrix(NA, nrow = n_boot, ncol = length(all_sig_terms))
+colnames(boot_matrix) <- all_sig_terms
+
+# Run bootstrap samples
+for(i in 1:n_boot) {
+  boot_sample <- up_filtered[sample(nrow(up_filtered), replace = TRUE), ]
+  boot_model <- lm(state_formula, data = boot_sample)
+  
+  # Store coefficients for all significant terms
+  for(term in all_sig_terms) {
+    if(term %in% names(coef(boot_model))) {
+      boot_matrix[i, term] <- coef(boot_model)[term]
+    }
+  }
+}
+
+# Calculate bootstrap CIs
+bootstrap_results <- data.frame()
+for(term in all_sig_terms) {
+  boot_values <- boot_matrix[, term]
+  ci <- quantile(boot_values, probs = c(0.025, 0.975), na.rm = TRUE)
+  
+  # Get original estimate
+  if(term %in% district_terms) {
+    district_name <- gsub("district_name", "", term)
+    orig_estimate <- significant_districts$estimate[significant_districts$district == district_name]
+    type <- "District"
+    clean_name <- district_name
+  } else {
+    orig_estimate <- significant_vars$estimate[significant_vars$term == term]
+    type <- "Variable" 
+    clean_name <- term
+  }
+  
+  bootstrap_results <- rbind(bootstrap_results, data.frame(
+    term = term,
+    clean_name = clean_name,
+    estimate = orig_estimate,
+    ci_lower = ci[1],
+    ci_upper = ci[2],
+    type = type
+  ))
+}
+  
+```
+
+## Save results
+```{r Save results }
+# Save results
+bootstrap_results <- read.csv("data/bootstrap_results.csv")
+
+```
+# 9. Bootstrap plot - Variables
+
+```{r  Bootstrap plot - Variables }
+p_boot_vars <- ggplot(bootstrap_results %>% filter(type == "Variable"), 
+                     aes(x = reorder(clean_name, estimate), y = estimate)) +
+  geom_point(color = "red", size = 2) +
+  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.2) +
+  geom_hline(yintercept = 0, linetype = "dashed", colour = "black") +
+  coord_flip() + 
+  labs(
+    title = "Bootstrap 95% CIs — Significant Variables", 
+    x = "Variables",
+    y = "Coefficient Estimate"
+  ) +
+  theme_minimal()
+print(p_boot_vars)
+```
+
+Bootstrap basically answers the question- "How much would my results change if I could re-run my study with different data from the same population?" and if these dramatic differences real effects or just statistical noise that happened by chance in our particular sample? We employed bootstrap resampling (1,000 iterations) to address this fundamental question. 
+
+
+- **Bootstrap Setup:** We performed 1,000 bootstrap iterations. 
+
+
+- **In each iteration:** Resampling our data with replacement of the same sample size n.
+Repeat this process 1000 times.
+
+
+- **Coefficient Extraction:** The coefficients for all pre-identified significant terms were extracted and stored.
+
+
+- **Confidence Interval Calculation:** After all iterations, we calculated the 2.5th and 97.5th percentiles of the distribution for each coefficient. This range constitutes the 95% bootstrap confidence interval. A coefficient is considered robust if this interval does not contain zero. if it has zero the empirical reality is that in some bootstrap samples, this district looked better than Agra and in other samples, it looked worse than Agra. So if  there's no consistent pattern - the effect bounces around zero.
+
+The Confidence interval helps us determine if a variable is truly significant without relying on the Normal Distribution assumptions that the data violated.
+We can say "we are 95% confident" that the true effect of (the variable that we are calculating: eg: availability of middle school) on the student-teacher ratio lies between the Lower CI and Upper CI.
+
+The bootstrap results provide a clear answer: These are real effects.
+
+
+- **Strong, Meaningful Effects:** Variables like middle schools (+3.86), public libraries (-3.05), and post offices (+2.83) show both statistical significance and substantial coefficient sizes. These represent powerful, actionable drivers of student-teacher ratios.
+
+- **Statistically Significant but Minimal Effects:** While BPL rate (+0.014) and Anganwadi availability (+1.56) are statistically significant (their confidence intervals do not cross zero), their coefficients are very small. This means that although the relationship is real and not due to chance, a unit change in these variables has an almost negligible impact on the student-teacher ratio in practical terms.
+ 
+# 10. Bootstrap for districts:
+```{r}
+# Bootstrap plot - Districts
+# Plot for Districts with "District: " prefix
+district_boot <- bootstrap_results %>% filter(type == "District")
+
+ggplot(district_boot, aes(x = reorder(clean_name, estimate), y = estimate)) +
+  geom_point(color = "darkblue", size = 2.5) +
+  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.2, color = "darkblue") +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "red") +
+  coord_flip() +
+  scale_x_discrete(labels = function(x) paste("District:", x)) +  # Add prefix to labels
+  labs(
+    title = "Bootstrap 95% CIs - Significant Districts",
+    x = NULL,  # Remove x-axis label since it's clear from the prefix
+    y = "Coefficient Estimate",
+    caption = "Based on 1000 bootstrap samples"
+  ) +
+  theme_minimal()
+
+
+```
+
+
+The bootstrap analysis confirms with high statistical confidence that the dramatic disparities in student-teacher ratios across districts are genuine and not due to random sampling variation. The 95% confidence intervals for all significant districts—from the severe shortages in Budaun and Bahraich to the favorable conditions in Etawah and Bijnor—firmly remain above or below zero. This validates that the identified crisis and high-performing districts represent real, persistent differences in educational resource allocation, underscoring the need for targeted, district-specific policy interventions.
+
+# 11. Log transformation
+
+```{r}
+# Remove zeros and negative values before log transformation
+up_filtered_log <- up_filtered %>%
+  filter(student_teacher_ratio > 0)  # Remove zeros and negative values
+summary(up_filtered_log$student_teacher_ratio)
+model_log <- lm(log(student_teacher_ratio) ~ district_name + ., data = up_filtered_log)
+# plot
+fitted_vals2 <- fitted(model_log)
+residual_vals2 <- resid(model_log)
+
+plot(fitted_vals2, residual_vals2,
+     pch = 19, cex = 0.6,
+     xlab = "Fitted Values",
+     ylab = "Residuals",
+     main = "Residuals vs Fitted (State-Level Log Model)")
+
+abline(h = 0, lwd = 2)
+```
+
+
+Logarithms compress the spread of the data.
+This compression makes extreme values (outliers) less extreme relative to the rest of the dataset, thereby stabilising the variance across the entire dataset.
+The log transformation has partially improved the model but significant issues remain, particularly with outliers. The "fanning out" effect is reduced, though it is not eliminated. It has captured some of the underlying non-linearity. However, multiple residuals below -2 on the log scale represent severe under-predictions - these are districts where the actual STR is much higher than predicted. The cluster of extremely negative residuals suggests the model consistently underestimates STR in certain districts.
+While the log transformation helped, the model still fails to capture the factors driving the most extreme cases of classroom overcrowding. The outliers represent real crisis districts that your current variables cannot explain.
+
+# 12. Challenges
+
+## 1.  Non-Random Data Loss Compromises Comparability:
+The data cleaning process, which removed villages with missing values or invalid student-teacher ratios, resulted in the exclusion of 23.7% of villages. Crucially, this data loss was not random; it has disproportionately affected the most disadvantaged villages, as these areas systematically had higher rates of missing data. So, comparing model metrics (like R2 or RMSE) across districts is structurally invalid. We would be  comparing a representative sample in Baghpat against a highly selective sample in Basti. Thus, we underestimate true between-district inequality. Many facilities/scheme variables could appear unrelated to STR simply because the villages where they matter most were removed.
+
+## 2. Poor Overall Model Fit:
+The state-level model yielded a low Adjusted R-squared (0.087), indicating it explains only 8.7% of the variance in student-teacher ratios. This poor fit means the model has limited power to make strong, generalizable claims about the real-world drivers of classroom overcrowding, as a large portion of the variation remains unexplained by our selected variables.
+
+## 3. Suspected Data Entry Errors: 
+The analysis was confounded by extreme outliers in districts like Etah and Ghaziabad, where implausibly high STR values suggest potential data entry errors (e.g., unreported classrooms). These outliers disproportionately influence the model, skewing results and complicating the interpretation of true underlying patterns.
+
+## 4. Absence of Population Denominators: 
+The lack of baseline population data—specifically, the total number of children under 6 and the total number of  adolescent girls made us unable to convert the variables- Total underweight children under 6 and total number of anemic adolescent girls into rates; introducing a potential population size bias.
+
+## 5. Methodological and Computational Hurdles:
+The bootstrapping procedure, while essential for validating results, was computationally intensive and time-consuming. Furthermore, recurring namespace conflicts in the code (e.g., needing to manually call dplyr::select) introduced inefficiencies and potential for error during the analysis.
+
+## 6. Challenges in Causal Interpretation: 
+The fundamental weakness of the model , a low Adjusted R² and  violations of regression OLS assumptions, severely limits its utility for causal inference. It is methodologically unsound to make strong causal claims about the drivers of student-teacher ratios based on a model that explains less than 9% of the variance and produces unreliable error structures. This created a dual challenge: first, the statistical foundation was too weak to support causal arguments, and second, it was difficult to find credible secondary literature to substantiate relationships emerging from a poorly specified model. The analysis is therefore best interpreted as revealing associative patterns rather than establishing causal mechanisms.
+
+# 13. Conclusion
+Through this exercise, we sought to see whether village-level facilities and living conditions can help explain why Student–Teacher Ratios differ so widely across Uttar Pradesh. The results show that the relationship between development and school staffing is not as straightforward as expected.
+
+We assumed that better facilities would lead to better-resourced schools. Instead, we found the opposite for several indicators. Villages with Middle Schools, Post Offices, and better sanitation consistently had higher STRs. This suggests that these services attract children from nearby, less-developed villages, increasing enrollment faster than the government can send additional teachers. In other words, the most developed villages often end up with the most crowded schools. The only facility linked to lower STRs is the presence of a Public Library, likely reflecting stronger local leadership and community involvement in education.
+
+At the same time, the strong District Fixed Effects and the relatively low explanatory power of the model ($R^2 \approx 8.7%$) show that village characteristics alone cannot explain most of the variation. A large share of the differences in STR appears to come from factors outside the village;such as district-level administration, teacher posting practices, political priorities, and long-standing issues like delayed transfers or under-staffed “ghost schools.”
+
+In short, while economic hardship and poor health conditions increase reliance on government schools, the supply of teachers does not adjust to match this demand. Improving STRs in Uttar Pradesh will therefore require more than building facilities at the village level. It needs major reforms in how teachers are allocated, transferred, and monitored—so that staffing keeps pace with the actual number of children attending school.
